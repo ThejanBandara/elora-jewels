@@ -1,0 +1,20 @@
+services:
+  elora-jewels:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: elora-jewels
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - ADMIN_USERNAME=${ADMIN_USERNAME:-admin@elorajewels.lk}
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-EloraAdmin2026!}
+      - SESSION_SECRET=${SESSION_SECRET:-elora-jewels-production-secret-change-me}
+      - ELORA_DATA_DIR=/app/data
+    volumes:
+      - elora_data:/app/data
+
+volumes:
+  elora_data:

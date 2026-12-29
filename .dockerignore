@@ -1,0 +1,14 @@
+node_modules
+npm-debug.log*
+.next
+out
+.git
+.gitignore
+data
+*.db
+*.db-wal
+*.db-shm
+.env
+.env*.local
+.DS_Store
+README.md

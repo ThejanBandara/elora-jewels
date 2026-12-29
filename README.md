@@ -1,36 +1,53 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Elora Jewels (`elorajewels.lk`)
 
-## Getting Started
+Modern luxury jewellery storefront and full store manager built for **Elora Jewels** (`@elorajewels.lk` — Eppawala, Anuradhapura, Sri Lanka).
 
-First, run the development server:
+## Features
+- **Dual-Mood Scrollytelling Storefront**: Obsidian & champagne-gold pinned hero reveal, parallax craft spread, horizontal-scroll collection lookbook, smooth transition into a warm ivory boutique catalog, macro zoom quick-view modal, and 3-step No-COD ordering guide.
+- **Sri Lanka Bank-Transfer + WhatsApp Checkout**: Calculates LKR subtotals and flat/free courier thresholds, records orders (`ELR-XXXX`) in SQLite as *Pending Payment*, displays copyable bank account details, and opens a pre-filled WhatsApp order message to `077 358 8826`.
+- **Full Admin Panel (`/admin`)**:
+  - HTTP-only signed session authentication (`/admin/login`)
+  - Multi-image drag-and-drop product photo upload (persisted in `./data/uploads` and served dynamically via `/api/uploads/...`)
+  - Inline `- / +` stock quick-steppers, direct stock editing, low-stock (`Only X left`) & sold-out (`Inquire on WhatsApp`) badges, and Draft/Hidden toggles
+  - Automatic stock deduction **only** when an order is marked **Paid / Confirmed** (and automatic stock restoration if cancelled)
+  - Category management, store settings, and admin credential updates
 
+---
+
+## Deploy with `docker build` & `docker run`
+
+### 1. Build the Docker Image
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+docker build -t elora-jewels .
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+### 2. Run the Container (with Persistent SQLite + Uploads Volume)
+```bash
+docker run -d \
+  --name elora-jewels \
+  --restart unless-stopped \
+  -p 3000:3000 \
+  -e ADMIN_USERNAME="admin@elorajewels.lk" \
+  -e ADMIN_PASSWORD="EloraAdmin2026!" \
+  -e SESSION_SECRET="change-this-to-a-secure-random-secret" \
+  -v elora_data:/app/data \
+  elora-jewels
+```
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+- **Storefront:** `http://localhost:3000`
+- **Admin Panel:** `http://localhost:3000/admin`
+- **Persistent Data:** Both `elora.db` (SQLite) and `uploads/` (uploaded product photos) live inside `/app/data`, so mounting `-v elora_data:/app/data` preserves all inventory, orders, settings, and uploaded photos across container restarts and image upgrades.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+*(Optional)* You can also launch via Docker Compose:
+```bash
+docker compose up -d --build
+```
 
-## Learn More
+---
 
-To learn more about Next.js, take a look at the following resources:
+## Local Development
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```bash
+npm install
+npm run dev
+```
