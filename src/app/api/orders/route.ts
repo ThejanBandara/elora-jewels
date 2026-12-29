@@ -2,6 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedAdmin } from "@/lib/auth";
 import { createCustomerOrder, getSettings, listOrders } from "@/lib/db";
 import { buildOrderWhatsAppUrl } from "@/lib/format";
+import {
+  checkRateLimit,
+  getClientIp,
+  verifySameOrigin,
+} from "@/lib/security";
+import { CustomerOrderSchema } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -14,34 +20,35 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const csrfError = verifySameOrigin(req);
+  if (csrfError) return csrfError;
+
+  const clientIp = getClientIp(req);
+  const rate = checkRateLimit(`order:${clientIp}`, 10, 10 * 60 * 1000);
+  if (!rate.allowed) {
+    return NextResponse.json(
+      {
+        error: `Too many order attempts. Please wait ${rate.retryAfterSec} seconds and try again.`,
+      },
+      {
+        status: 429,
+        headers: { "Retry-After": String(rate.retryAfterSec) },
+      }
+    );
+  }
+
   try {
     const body = await req.json();
-    const customer_name = String(body.customer_name || "").trim();
-    const customer_phone = String(body.customer_phone || "").trim();
-    const customer_address = String(body.customer_address || "").trim();
-    const customer_city = String(body.customer_city || "").trim();
-    const customer_note = String(body.customer_note || "").trim();
-    const items = Array.isArray(body.items) ? body.items : [];
-
-    if (!customer_name || !customer_phone || !customer_address || !customer_city) {
+    const parsed = CustomerOrderSchema.safeParse(body);
+    if (!parsed.success) {
+      const firstIssue = parsed.error.issues[0];
       return NextResponse.json(
-        {
-          error:
-            "Please provide your full name, WhatsApp/phone number, delivery address, and city.",
-        },
+        { error: firstIssue?.message || "Invalid order details." },
         { status: 400 }
       );
     }
 
-    const result = createCustomerOrder({
-      customer_name,
-      customer_phone,
-      customer_address,
-      customer_city,
-      customer_note,
-      items,
-    });
-
+    const result = createCustomerOrder(parsed.data);
     if (!result.ok || !result.order) {
       return NextResponse.json(
         { error: result.error || "Unable to place order." },

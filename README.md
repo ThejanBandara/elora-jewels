@@ -2,15 +2,31 @@
 
 Modern luxury jewellery storefront and full store manager built for **Elora Jewels** (`@elorajewels.lk` — Eppawala, Anuradhapura, Sri Lanka).
 
-## Features
-- **Dual-Mood Scrollytelling Storefront**: Obsidian & champagne-gold pinned hero reveal, parallax craft spread, horizontal-scroll collection lookbook, smooth transition into a warm ivory boutique catalog, macro zoom quick-view modal, and 3-step No-COD ordering guide.
-- **Sri Lanka Bank-Transfer + WhatsApp Checkout**: Calculates LKR subtotals and flat/free courier thresholds, records orders (`ELR-XXXX`) in SQLite as *Pending Payment*, displays copyable bank account details, and opens a pre-filled WhatsApp order message to `077 358 8826`.
-- **Full Admin Panel (`/admin`)**:
-  - HTTP-only signed session authentication (`/admin/login`)
-  - Multi-image drag-and-drop product photo upload (persisted in `./data/uploads` and served dynamically via `/api/uploads/...`)
-  - Inline `- / +` stock quick-steppers, direct stock editing, low-stock (`Only X left`) & sold-out (`Inquire on WhatsApp`) badges, and Draft/Hidden toggles
-  - Automatic stock deduction **only** when an order is marked **Paid / Confirmed** (and automatic stock restoration if cancelled)
-  - Category management, store settings, and admin credential updates
+## Architecture & Security Highlights
+- **Drizzle ORM + Built-in `node:sqlite` (`src/lib/schema.ts`, `src/lib/db.ts`)**:
+  - Strongly typed relational schema and parameterized query builder powered by **Drizzle ORM** (`admins`, `settings`, `categories`, `products`, `orders`) with atomic transactions.
+  - Uses Node.js's built-in `node:sqlite` engine (**Node.js 22.5+**) with **zero native C++ `node-gyp` packages**, so `npm install` works cleanly across Windows, macOS, Linux, and Docker without C++ build tools.
+- **Store Security Hardening (`src/lib/security.ts`, `src/lib/validation.ts`, `src/lib/auth.ts`)**:
+  - **Runtime Schema Validation (`Zod`)**: Strict validation and control-character sanitization on all customer orders, product edits, categories, store settings, and image URLs (blocking `javascript:` and non-HTTPS external schemes), with server-side LKR price calculation.
+  - **Memory-Hard Password Hashing & Session Revocation**: `crypto.scryptSync` with 16-byte random salts, timing-safe verification, auto-generated 256-bit cryptographic session secret persisted outside Git (`./data/.session_secret`), `HttpOnly` + `SameSite=Strict` cookies (`Secure` auto-enabled on HTTPS), and automatic revocation of existing sessions whenever the admin password changes.
+  - **CSRF & Rate Limiting**: Same-origin (`Origin` / `Referer`) verification on every mutating endpoint plus sliding-window IP rate limiting on `/api/admin/login` (brute-force protection) and `/api/orders` (order-spam protection).
+  - **Binary Magic-Byte Image Verification**: Inspects raw file headers (`JPEG`, `PNG`, `WebP`, `GIF`, `AVIF`) rather than trusting file extensions, blocks SVG/script uploads, assigns random UUID filenames, and serves uploads with `X-Content-Type-Options: nosniff` and locked-down CSP headers.
+
+---
+
+## Local Development
+
+Requires **Node.js 22.5+** (recommended: Node 22 LTS or newer).
+
+```bash
+git clone https://github.com/ThejanBandara/elora-jewels.git
+cd elora-jewels
+npm install
+npm run dev
+```
+
+- **Storefront:** `http://localhost:3000`
+- **Admin Panel:** `http://localhost:3000/admin` (default seeded login: `admin@elorajewels.lk` / `EloraAdmin2026!`)
 
 ---
 
@@ -29,25 +45,7 @@ docker run -d \
   -p 3000:3000 \
   -e ADMIN_USERNAME="admin@elorajewels.lk" \
   -e ADMIN_PASSWORD="EloraAdmin2026!" \
-  -e SESSION_SECRET="change-this-to-a-secure-random-secret" \
+  -e SESSION_SECRET="replace-with-a-32-char-or-longer-random-secret" \
   -v elora_data:/app/data \
   elora-jewels
-```
-
-- **Storefront:** `http://localhost:3000`
-- **Admin Panel:** `http://localhost:3000/admin`
-- **Persistent Data:** Both `elora.db` (SQLite) and `uploads/` (uploaded product photos) live inside `/app/data`, so mounting `-v elora_data:/app/data` preserves all inventory, orders, settings, and uploaded photos across container restarts and image upgrades.
-
-*(Optional)* You can also launch via Docker Compose:
-```bash
-docker compose up -d --build
-```
-
----
-
-## Local Development
-
-```bash
-npm install
-npm run dev
 ```

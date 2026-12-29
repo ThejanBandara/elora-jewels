@@ -4,21 +4,20 @@ import path from "path";
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedAdmin } from "@/lib/auth";
 import { getUploadsDir } from "@/lib/db";
+import {
+  detectSafeImageExtension,
+  verifySameOrigin,
+} from "@/lib/security";
 
 export const dynamic = "force-dynamic";
 
-const ALLOWED_EXT: Record<string, string> = {
-  "image/jpeg": ".jpg",
-  "image/jpg": ".jpg",
-  "image/png": ".png",
-  "image/webp": ".webp",
-  "image/gif": ".gif",
-  "image/avif": ".avif",
-};
-
 const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10MB per image
+const MAX_FILES_PER_BATCH = 8;
 
 export async function POST(req: NextRequest) {
+  const csrfError = verifySameOrigin(req);
+  if (csrfError) return csrfError;
+
   const admin = await getAuthenticatedAdmin();
   if (!admin) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -35,38 +34,40 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (files.length > MAX_FILES_PER_BATCH) {
+      return NextResponse.json(
+        { error: `Please upload at most ${MAX_FILES_PER_BATCH} images at a time.` },
+        { status: 400 }
+      );
+    }
+
     const uploadsDir = getUploadsDir();
     const urls: string[] = [];
 
     for (const entry of files) {
       if (!(entry instanceof File)) continue;
-      if (entry.size > MAX_FILE_BYTES) {
+      if (entry.size === 0 || entry.size > MAX_FILE_BYTES) {
         return NextResponse.json(
           { error: `"${entry.name}" exceeds the 10MB maximum image size.` },
           { status: 400 }
         );
       }
 
-      const ext =
-        ALLOWED_EXT[entry.type] ||
-        path.extname(entry.name || "").toLowerCase() ||
-        ".jpg";
-      if (![".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"].includes(ext)) {
+      const buffer = Buffer.from(await entry.arrayBuffer());
+      const verifiedExt = detectSafeImageExtension(buffer);
+      if (!verifiedExt) {
         return NextResponse.json(
           {
-            error: `"${entry.name}" is not a supported image format (use JPG, PNG, WebP, GIF, or AVIF).`,
+            error: `"${entry.name}" failed binary image verification. Only genuine JPG, PNG, WebP, GIF, and AVIF images are accepted.`,
           },
           { status: 400 }
         );
       }
 
-      const uniqueName = `elora-${Date.now()}-${crypto
-        .randomBytes(5)
-        .toString("hex")}${ext}`;
-      const arrayBuf = await entry.arrayBuffer();
+      const uniqueName = `elora-${crypto.randomUUID()}${verifiedExt}`;
       fs.writeFileSync(
         /* turbopackIgnore: true */ path.join(uploadsDir, uniqueName),
-        Buffer.from(arrayBuf)
+        buffer
       );
       urls.push(`/api/uploads/${uniqueName}`);
     }

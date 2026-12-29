@@ -1,7 +1,29 @@
-import Database from "better-sqlite3";
 import fs from "fs";
+import { createRequire } from "module";
 import path from "path";
-import { hashPassword, verifyPassword } from "./auth";
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  inArray,
+  lte,
+  sql,
+} from "drizzle-orm";
+import {
+  drizzle,
+  type SQLJsDatabase,
+} from "drizzle-orm/sql-js";
+import { hashPassword, verifyPassword } from "./auth-crypto";
+import {
+  adminsTable,
+  categoriesTable,
+  ordersTable,
+  productsTable,
+  schema,
+  settingsTable,
+} from "./schema";
 import type {
   AdminOverviewStats,
   Category,
@@ -36,9 +58,109 @@ function slugify(value: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
+// ---------- Built-in node:sqlite Adapter for Drizzle ORM ----------
+// Eliminates native C++ node-gyp dependencies (such as better-sqlite3) so
+// `npm install` succeeds cleanly across Windows, macOS, Linux, and Docker.
+interface NativeStatementSync {
+  run: (...params: unknown[]) => { changes: number | bigint; lastInsertRowid: number | bigint };
+  get: (...params: unknown[]) => unknown;
+  all: (...params: unknown[]) => unknown[];
+  setReturnArrays: (enabled: boolean) => void;
+}
+
+interface NativeDatabaseSync {
+  exec: (sqlText: string) => void;
+  prepare: (sqlText: string) => NativeStatementSync;
+}
+
+function createNodeSqliteDrizzleClient(dbPath: string) {
+  const nodeRequire = createRequire(path.join(process.cwd(), "package.json"));
+  const { DatabaseSync } = nodeRequire("node:sqlite") as {
+    DatabaseSync: new (filename: string) => NativeDatabaseSync;
+  };
+
+  const nativeDb = new DatabaseSync(dbPath);
+  nativeDb.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+
+  // Implements the synchronous sql.js client contract expected by drizzle-orm/sql-js
+  const client = {
+    exec: (sqlText: string) => nativeDb.exec(sqlText),
+    run: (sqlText: string, params?: unknown[]) => {
+      nativeDb.prepare(sqlText).run(...(params ?? []));
+      return client;
+    },
+    prepare: (sqlText: string) => {
+      let arrayRows: unknown[][] = [];
+      let objectRows: Record<string, unknown>[] = [];
+      let cursor = -1;
+      let isBound = false;
+
+      return {
+        run(params?: unknown[]) {
+          const stmt = nativeDb.prepare(sqlText);
+          stmt.run(...(params ?? []));
+        },
+        bind(params?: unknown[]) {
+          const bound = params ?? [];
+          const arrStmt = nativeDb.prepare(sqlText);
+          arrStmt.setReturnArrays(true);
+          arrayRows = arrStmt.all(...bound) as unknown[][];
+
+          const objStmt = nativeDb.prepare(sqlText);
+          objStmt.setReturnArrays(false);
+          objectRows = objStmt.all(...bound) as Record<string, unknown>[];
+
+          cursor = -1;
+          isBound = true;
+          return true;
+        },
+        step() {
+          if (!isBound) {
+            this.bind([]);
+          }
+          cursor += 1;
+          return cursor < arrayRows.length;
+        },
+        get(params?: unknown[]) {
+          if (params !== undefined) {
+            const arrStmt = nativeDb.prepare(sqlText);
+            arrStmt.setReturnArrays(true);
+            const row = arrStmt.get(...params) as unknown[] | undefined;
+            return row ?? [];
+          }
+          return arrayRows[cursor] ?? [];
+        },
+        getAsObject(params?: unknown[]) {
+          if (params !== undefined) {
+            const objStmt = nativeDb.prepare(sqlText);
+            objStmt.setReturnArrays(false);
+            const row = objStmt.get(...params) as
+              | Record<string, unknown>
+              | undefined;
+            return row ? { ...row } : {};
+          }
+          const current = objectRows[cursor];
+          return current ? { ...current } : {};
+        },
+        free() {
+          arrayRows = [];
+          objectRows = [];
+          cursor = -1;
+          isBound = false;
+          return true;
+        },
+      };
+    },
+  };
+
+  return { nativeDb, client };
+}
+
+type EloraDrizzleDb = SQLJsDatabase<typeof schema>;
+
 declare global {
   // eslint-disable-next-line no-var
-  var __eloraSqliteDb: Database.Database | undefined;
+  var __eloraDrizzleDb: EloraDrizzleDb | undefined;
 }
 
 const DEFAULT_SETTINGS: StoreSettings = {
@@ -61,25 +183,25 @@ const DEFAULT_SETTINGS: StoreSettings = {
     "Island-wide Courier Delivery from Anuradhapura • Bank Transfer Orders Only (No Cash on Delivery)",
 };
 
-export function getDb(): Database.Database {
-  if (global.__eloraSqliteDb) {
-    return global.__eloraSqliteDb;
+export function getDb(): EloraDrizzleDb {
+  if (global.__eloraDrizzleDb) {
+    return global.__eloraDrizzleDb;
   }
 
   const dbPath = path.join(getDataDir(), "elora.db");
-  const db = new Database(dbPath);
-  db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
+  const { nativeDb, client } = createNodeSqliteDrizzleClient(dbPath);
+  initSchemaTables(nativeDb);
 
-  initSchema(db);
-  seedIfEmpty(db);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const orm = drizzle(client as any, { schema });
+  seedIfEmpty(orm);
 
-  global.__eloraSqliteDb = db;
-  return db;
+  global.__eloraDrizzleDb = orm;
+  return orm;
 }
 
-function initSchema(db: Database.Database): void {
-  db.exec(`
+function initSchemaTables(nativeDb: NativeDatabaseSync): void {
+  nativeDb.exec(`
     CREATE TABLE IF NOT EXISTS admins (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       username TEXT NOT NULL UNIQUE,
@@ -140,87 +262,92 @@ function initSchema(db: Database.Database): void {
   `);
 }
 
-function seedIfEmpty(db: Database.Database): void {
-  const adminCount = (
-    db.prepare("SELECT COUNT(*) as c FROM admins").get() as { c: number }
-  ).c;
-  if (adminCount === 0) {
-    const defaultUser =
-      process.env.ADMIN_USERNAME || "admin@elorajewels.lk";
+function seedIfEmpty(db: EloraDrizzleDb): void {
+  const existingAdmins = db
+    .select({ count: sql<number>`count(*)` })
+    .from(adminsTable)
+    .get();
+
+  if (!existingAdmins || existingAdmins.count === 0) {
+    const defaultUser = process.env.ADMIN_USERNAME || "admin@elorajewels.lk";
     const defaultPass = process.env.ADMIN_PASSWORD || "EloraAdmin2026!";
-    db.prepare(
-      "INSERT INTO admins (username, password_hash) VALUES (?, ?)"
-    ).run(defaultUser.trim().toLowerCase(), hashPassword(defaultPass));
+    db.insert(adminsTable)
+      .values({
+        username: defaultUser.trim().toLowerCase(),
+        passwordHash: hashPassword(defaultPass),
+      })
+      .run();
   }
 
-  const upsertSetting = db.prepare(
-    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)"
-  );
   for (const [key, val] of Object.entries(DEFAULT_SETTINGS)) {
-    upsertSetting.run(key, String(val));
+    db.insert(settingsTable)
+      .values({ key, value: String(val) })
+      .onConflictDoNothing()
+      .run();
   }
 
-  const catCount = (
-    db.prepare("SELECT COUNT(*) as c FROM categories").get() as { c: number }
-  ).c;
-  if (catCount > 0) {
+  const existingCategories = db
+    .select({ count: sql<number>`count(*)` })
+    .from(categoriesTable)
+    .get();
+  if (existingCategories && existingCategories.count > 0) {
     return;
   }
 
-  const seedTransaction = db.transaction(() => {
-    const insertCat = db.prepare(
-      "INSERT INTO categories (name, slug, description, sort_order) VALUES (?, ?, ?, ?)"
-    );
-
+  db.transaction((tx) => {
     const categoriesSeed = [
       {
         name: "Necklaces",
         slug: "necklaces",
         description:
           "Delicate 18k gold-vermeil chains, freshwater pearl drops, and everyday layering pendants.",
-        sort_order: 1,
+        sortOrder: 1,
       },
       {
         name: "Anklet Collection",
         slug: "anklets",
         description:
           "Signature Sri Lankan double-strand charm anklets and tarnish-resistant seed pearl chains.",
-        sort_order: 2,
+        sortOrder: 2,
       },
       {
         name: "Rings",
         slug: "rings",
         description:
           "Sculpted gold signets, dainty cubic zirconia solitaires, and 925 sterling silver stackable bands.",
-        sort_order: 3,
+        sortOrder: 3,
       },
       {
         name: "Thodu Boxes",
         slug: "thodu-boxes",
         description:
           "Curated velvet gift sets of traditional-meets-modern Sri Lankan thodu ear studs.",
-        sort_order: 4,
+        sortOrder: 4,
       },
       {
         name: "Earring Boxes",
         slug: "earring-boxes",
         description:
           "Multi-pair huggie hoop, pearl drop, and crystal pavé ear cuff gift collections.",
-        sort_order: 5,
+        sortOrder: 5,
       },
       {
         name: "Travel Jewelry Boxes",
         slug: "jewelry-boxes",
         description:
           "Plush suede-lined zip organizers and curated starter boxes to protect your favourite pieces.",
-        sort_order: 6,
+        sortOrder: 6,
       },
     ];
 
     const catIds: Record<string, number> = {};
     for (const c of categoriesSeed) {
-      const info = insertCat.run(c.name, c.slug, c.description, c.sort_order);
-      catIds[c.slug] = Number(info.lastInsertRowid);
+      const inserted = tx
+        .insert(categoriesTable)
+        .values(c)
+        .returning({ id: categoriesTable.id })
+        .get();
+      catIds[c.slug] = inserted.id;
     }
 
     const defaultCare =
@@ -230,323 +357,296 @@ function seedIfEmpty(db: Database.Database): void {
       {
         name: "Aurelia Diamond-Cut Medallion Pendant",
         slug: "aurelia-diamond-cut-medallion-pendant",
-        category_id: catIds["necklaces"],
-        price_lkr: 3450,
-        compare_at_lkr: 3950,
+        categoryId: catIds["necklaces"],
+        priceLkr: 3450,
+        compareAtLkr: 3950,
         stock: 9,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/hero-obsidian-pendant.jpg",
           "/images/products/obsidian-pendant-macro.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Faceted cushion medallion set with micro-pavé zirconia on a diamond-cut cable chain.",
         description:
           "Our signature hero piece inspired by the Elora diamond crest. Crafted over surgical-grade 316L stainless steel with thick 18k champagne-gold PVD plating that resists tropical humidity and tarnishing.",
         material: "18k Gold PVD over 316L Stainless Steel • AAA Cubic Zirconia",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
       {
         name: "Anuradha Baroque Pearl Drop Necklace",
         slug: "anuradha-baroque-pearl-drop-necklace",
-        category_id: catIds["necklaces"],
-        price_lkr: 2850,
-        compare_at_lkr: 3200,
+        categoryId: catIds["necklaces"],
+        priceLkr: 2850,
+        compareAtLkr: 3200,
         stock: 2,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/pearl-drop-necklace.jpg",
           "/images/products/pearl-drop-macro.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Natural organic freshwater baroque pearl suspended from a whisper-thin 18k gold chain.",
         description:
           "Each cultured freshwater pearl carries its own organic contour and satin lustre, paired with an adjustable 40cm–45cm tarnish-free gold chain suited for both office wear and evening sarees.",
         material: "18k Gold-Plated Titanium Steel • Cultured Freshwater Pearl",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
       {
         name: "Serendib Layered Herringbone & Solitaire Set",
         slug: "serendib-layered-herringbone-solitaire-set",
-        category_id: catIds["necklaces"],
-        price_lkr: 3690,
-        compare_at_lkr: 4250,
+        categoryId: catIds["necklaces"],
+        priceLkr: 3690,
+        compareAtLkr: 4250,
         stock: 11,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/layered-gold-necklace.jpg",
           "/images/products/solitaire-chain-detail.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Two-in-one liquid-gold herringbone ribbon paired with a floating 4-prong solitaire drop.",
         description:
           "Effortless collarbone layering in a single clasp. Wear both chains together for luminous evening reflection or detach to style solo.",
         material: "18k Gold PVD Stainless Steel • Solitaire Cubic Zirconia",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
       {
         name: "Petite Solitaire Collar Chain",
         slug: "petite-solitaire-collar-chain",
-        category_id: catIds["necklaces"],
-        price_lkr: 2190,
-        compare_at_lkr: null,
+        categoryId: catIds["necklaces"],
+        priceLkr: 2190,
+        compareAtLkr: null,
         stock: 14,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/solitaire-chain-detail.jpg",
           "/images/products/layered-gold-necklace.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Minimalist single-stone bezel solitaire designed for everyday tropical wear.",
         description:
           "Featherlight and hypoallergenic, this everyday solitaire sits cleanly at the hollow of the neck and layers seamlessly with longer pendants.",
         material: "Hypoallergenic 316L Stainless Steel • 18k Gold Finish",
-        care_instructions: defaultCare,
-        is_featured: 0,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: false,
+        isPublished: true,
       },
       {
         name: "Celeste Double-Strand Star & Teardrop Anklet",
         slug: "celeste-double-strand-star-anklet",
-        category_id: catIds["anklets"],
-        price_lkr: 2350,
-        compare_at_lkr: 2750,
+        categoryId: catIds["anklets"],
+        priceLkr: 2350,
+        compareAtLkr: 2750,
         stock: 8,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/gold-charm-anklet.jpg",
           "/images/products/star-anklet-detail.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Best-selling TikTok double chain anklet with alternating pavé stars and pear-cut drops.",
         description:
           "A customer favourite from our @elorajewels.lk Anklet Collection. Features an adjustable 21cm + 5cm extender clasp so it drapes gracefully at the ankle.",
         material: "Tarnish-Free 18k Gold PVD • Micro-Pavé Zirconia Charms",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
       {
         name: "Mirissa Seed-Pearl Gold Link Anklet",
         slug: "mirissa-seed-pearl-gold-anklet",
-        category_id: catIds["anklets"],
-        price_lkr: 1990,
-        compare_at_lkr: null,
+        categoryId: catIds["anklets"],
+        priceLkr: 1990,
+        compareAtLkr: null,
         stock: 3,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/pearl-chain-anklet.jpg",
           "/images/products/gold-charm-anklet.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Dainty wire-wrapped seed pearls hand-linked along a coastal gold cable chain.",
         description:
           "Delicate, luminous, and featherlight on the skin—crafted for coastal getaways, bridal trousseaus, and everyday barefoot elegance.",
         material: "18k Gold-Plated Stainless Steel • Freshwater Seed Pearls",
-        care_instructions: defaultCare,
-        is_featured: 0,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: false,
+        isPublished: true,
       },
       {
         name: "Lumière Starlight Charm Anklet",
         slug: "lumiere-starlight-charm-anklet",
-        category_id: catIds["anklets"],
-        price_lkr: 1850,
-        compare_at_lkr: 2200,
+        categoryId: catIds["anklets"],
+        priceLkr: 1850,
+        compareAtLkr: 2200,
         stock: 0,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/star-anklet-detail.jpg",
           "/images/products/gold-charm-anklet.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Fine single-strand ankle chain accented with petite zirconia teardrops.",
         description:
           "Subtle movement and sparkle with every step. Currently sold out from our latest TikTok drop—tap Inquire on WhatsApp to reserve from our upcoming restock.",
         material: "18k Gold PVD • Cubic Zirconia",
-        care_instructions: defaultCare,
-        is_featured: 0,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: false,
+        isPublished: true,
       },
       {
         name: "Sovereign Gold Trio Stacking Ring Set",
         slug: "sovereign-gold-trio-stacking-rings",
-        category_id: catIds["rings"],
-        price_lkr: 2950,
-        compare_at_lkr: 3450,
+        categoryId: catIds["rings"],
+        priceLkr: 2950,
+        compareAtLkr: 3450,
         stock: 7,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/gold-stack-rings.jpg",
           "/images/products/gold-signet-detail.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Set of 3 sculpted rings: oval solitaire, braided rope band, and brushed satin oval signet.",
         description:
           "Three complementary textures curated to stack across multiple fingers. Mention your preferred US ring size (6, 7, or 8) in the checkout note.",
         material: "18k Brushed & Polished Gold PVD • Oval-Cut Zirconia",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
       {
         name: "Ribbon & Solitaire 925 Silver Ring Selection",
         slug: "ribbon-solitaire-925-silver-ring",
-        category_id: catIds["rings"],
-        price_lkr: 1650,
-        compare_at_lkr: 1950,
+        categoryId: catIds["rings"],
+        priceLkr: 1650,
+        compareAtLkr: 1950,
         stock: 16,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/silver-ring-tray.jpg",
           "/images/products/silver-bow-ring-detail.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Dainty sterling-finish bow motif, pear solitaire, or eternity band from our velvet ring bar.",
         description:
           "Inspired directly by our viral TikTok Ring Tray reel. Add your preferred motif (Bow Pavé, Pear Solitaire, or Beaded Band) and ring size in your order note.",
         material: "Rhodium-Plated 925 Sterling Silver Finish • AAA Zirconia",
-        care_instructions: defaultCare,
-        is_featured: 0,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: false,
+        isPublished: true,
       },
       {
         name: "Nelum Heritage 6-Pair Thodu Gift Box",
         slug: "nelum-heritage-6-pair-thodu-box",
-        category_id: catIds["thodu-boxes"],
-        price_lkr: 4450,
-        compare_at_lkr: 5100,
+        categoryId: catIds["thodu-boxes"],
+        priceLkr: 4450,
+        compareAtLkr: 5100,
         stock: 2,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/thodu-studs-box.jpg",
           "/images/products/lotus-thodu-detail.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Six pairs of 18k gold lotus, pearl-halo, and starburst Sri Lankan thodu studs in a cream suede keepsake box.",
         description:
           "Our signature giftable Thodu Box. Includes two pairs of sculpted Nelum lotus studs, two pairs of pearl-cluster florets, and two pairs of sunburst crystal studs nestled in a reusable cream suede box.",
         material: "18k Gold-Plated Hypoallergenic Posts • Micro Pearls & Zirconia",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
       {
         name: "Kandyan Blossom Mini Thodu Trio",
         slug: "kandyan-blossom-mini-thodu-trio",
-        category_id: catIds["thodu-boxes"],
-        price_lkr: 2790,
-        compare_at_lkr: null,
+        categoryId: catIds["thodu-boxes"],
+        priceLkr: 2790,
+        compareAtLkr: null,
         stock: 6,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/lotus-thodu-detail.jpg",
           "/images/products/thodu-studs-box.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Three everyday floral and pearl thodu stud pairs presented in a compact velvet gift case.",
         description:
           "Designed for sensitive ears with comfort screw-style and butterfly backs, making it an effortless birthday or bridesmaid gift across Sri Lanka.",
         material: "18k Gold PVD Surgical Steel Posts • Freshwater Micro-Pearls",
-        care_instructions: defaultCare,
-        is_featured: 0,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: false,
+        isPublished: true,
       },
       {
         name: "Éclat 3-Pair Huggie & Pearl Hoop Box",
         slug: "eclat-3-pair-huggie-pearl-hoop-box",
-        category_id: catIds["earring-boxes"],
-        price_lkr: 4250,
-        compare_at_lkr: 4800,
+        categoryId: catIds["earring-boxes"],
+        priceLkr: 4250,
+        compareAtLkr: 4800,
         stock: 5,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/earring-hoops-box.jpg",
           "/images/products/pearl-huggie-detail.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Complete ear-wardrobe gift box: polished gold dome huggies, removable baroque pearl drops, and pavé crystal hoops.",
         description:
           "Three versatile hoop silhouettes housed in a linen-bound velvet slot box so you can transition effortlessly from morning lectures or meetings to evening celebrations.",
         material: "18k Gold Vermeil Finish over 316L Steel • Baroque Pearls & Pavé CZ",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
       {
         name: "Elora Signature Velvet Travel Jewelry Organizer",
         slug: "elora-signature-velvet-travel-organizer",
-        category_id: catIds["jewelry-boxes"],
-        price_lkr: 3250,
-        compare_at_lkr: 3750,
+        categoryId: catIds["jewelry-boxes"],
+        priceLkr: 3250,
+        compareAtLkr: 3750,
         stock: 10,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/travel-organizer-box.jpg",
           "/images/products/earring-hoops-box.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Structured ivory linen & plush suede jewelry box with dedicated ring rolls and earring dividers.",
         description:
           "Keep chains tangle-free and gold finishes gleaming against Sri Lanka's humidity. Compact enough for weekend travel yet spacious enough for 12+ rings, hoops, and necklaces.",
         material: "Woven Cream Linen Exterior • Anti-Tarnish Micro-Suede Lining",
-        care_instructions:
+        careInstructions:
           "Spot clean exterior gently with a slightly damp cloth. Keep closed in a cool, dry drawer.",
-        is_featured: 0,
-        is_published: 1,
+        isFeatured: false,
+        isPublished: true,
       },
       {
         name: "Grand Bridal Curated Jewelry Box (5-Piece Edition)",
         slug: "grand-bridal-curated-jewelry-box",
-        category_id: catIds["jewelry-boxes"],
-        price_lkr: 8950,
-        compare_at_lkr: 10400,
+        categoryId: catIds["jewelry-boxes"],
+        priceLkr: 8950,
+        compareAtLkr: 10400,
         stock: 1,
-        images: [
+        imagesJson: JSON.stringify([
           "/images/products/earring-hoops-box.jpg",
           "/images/products/pearl-drop-necklace.jpg",
           "/images/products/thodu-studs-box.jpg",
-        ],
-        short_description:
+        ]),
+        shortDescription:
           "Luxury gift bundle: travel organizer box pre-filled with our baroque pearl necklace, huggie hoops, lotus thodu pair & gold anklet.",
         description:
           "Our ultimate all-in-one gift experience—curated directly from Elora Jewels' top TikTok playlists and packed ready to gift with a handwritten calligraphy card.",
         material: "18k Gold PVD Curated Suite + Anti-Tarnish Organizer Box",
-        care_instructions: defaultCare,
-        is_featured: 1,
-        is_published: 1,
+        careInstructions: defaultCare,
+        isFeatured: true,
+        isPublished: true,
       },
     ];
 
-    const insertProd = db.prepare(`
-      INSERT INTO products (
-        name, slug, category_id, price_lkr, compare_at_lkr, stock,
-        images_json, short_description, description, material, care_instructions,
-        is_featured, is_published
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
     const insertedProductIds: number[] = [];
     for (const p of productsSeed) {
-      const res = insertProd.run(
-        p.name,
-        p.slug,
-        p.category_id,
-        p.price_lkr,
-        p.compare_at_lkr,
-        p.stock,
-        JSON.stringify(p.images),
-        p.short_description,
-        p.description,
-        p.material,
-        p.care_instructions,
-        p.is_featured,
-        p.is_published
-      );
-      insertedProductIds.push(Number(res.lastInsertRowid));
+      const inserted = tx
+        .insert(productsTable)
+        .values(p)
+        .returning({ id: productsTable.id })
+        .get();
+      insertedProductIds.push(inserted.id);
     }
-
-    // Seed 2 realistic Sri Lankan sample orders (1 confirmed, 1 pending payment)
-    const insertOrder = db.prepare(`
-      INSERT INTO orders (
-        order_code, customer_name, customer_phone, customer_address, customer_city,
-        customer_note, items_json, subtotal_lkr, shipping_lkr, total_lkr,
-        status, stock_deducted
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
 
     const sampleOrder1Items: OrderItem[] = [
       {
@@ -564,20 +664,22 @@ function seedIfEmpty(db: Database.Database): void {
         image: "/images/products/gold-charm-anklet.jpg",
       },
     ];
-    insertOrder.run(
-      "ELR-1001",
-      "Kavindi Perera",
-      "071 482 9910",
-      "No. 42, Temple Road, New Town",
-      "Anuradhapura",
-      "Gift wrap please! Sending BOC slip on WhatsApp.",
-      JSON.stringify(sampleOrder1Items),
-      5800,
-      450,
-      6250,
-      "confirmed",
-      1
-    );
+    tx.insert(ordersTable)
+      .values({
+        orderCode: "ELR-1001",
+        customerName: "Kavindi Perera",
+        customerPhone: "071 482 9910",
+        customerAddress: "No. 42, Temple Road, New Town",
+        customerCity: "Anuradhapura",
+        customerNote: "Gift wrap please! Sending BOC slip on WhatsApp.",
+        itemsJson: JSON.stringify(sampleOrder1Items),
+        subtotalLkr: 5800,
+        shippingLkr: 450,
+        totalLkr: 6250,
+        status: "confirmed",
+        stockDeducted: true,
+      })
+      .run();
 
     const sampleOrder2Items: OrderItem[] = [
       {
@@ -595,33 +697,30 @@ function seedIfEmpty(db: Database.Database): void {
         image: "/images/products/gold-stack-rings.jpg",
       },
     ];
-    insertOrder.run(
-      "ELR-1002",
-      "Dilshani Jayawardena",
-      "077 819 3345",
-      "18/B Flower Terrace, Peradeniya Road",
-      "Kandy",
-      "Ring Size 7 please.",
-      JSON.stringify(sampleOrder2Items),
-      7400,
-      0,
-      7400,
-      "pending",
-      0
-    );
+    tx.insert(ordersTable)
+      .values({
+        orderCode: "ELR-1002",
+        customerName: "Dilshani Jayawardena",
+        customerPhone: "077 819 3345",
+        customerAddress: "18/B Flower Terrace, Peradeniya Road",
+        customerCity: "Kandy",
+        customerNote: "Ring Size 7 please.",
+        itemsJson: JSON.stringify(sampleOrder2Items),
+        subtotalLkr: 7400,
+        shippingLkr: 0,
+        totalLkr: 7400,
+        status: "pending",
+        stockDeducted: false,
+      })
+      .run();
   });
-
-  seedTransaction();
 }
 
-// ---------- Settings ----------
+// ---------- Settings (Drizzle ORM) ----------
 
 export function getSettings(): StoreSettings {
   const db = getDb();
-  const rows = db.prepare("SELECT key, value FROM settings").all() as Array<{
-    key: string;
-    value: string;
-  }>;
+  const rows = db.select().from(settingsTable).all();
   const map: Record<string, string> = {};
   for (const r of rows) {
     map[r.key] = r.value;
@@ -659,37 +758,50 @@ export function getSettings(): StoreSettings {
 
 export function updateSettings(partial: Partial<StoreSettings>): StoreSettings {
   const db = getDb();
-  const upsert = db.prepare(
-    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-  );
-  const tx = db.transaction(() => {
+  db.transaction((tx) => {
     for (const [k, v] of Object.entries(partial)) {
       if (v !== undefined && k in DEFAULT_SETTINGS) {
-        upsert.run(k, String(v));
+        tx.insert(settingsTable)
+          .values({ key: k, value: String(v) })
+          .onConflictDoUpdate({
+            target: settingsTable.key,
+            set: { value: String(v) },
+          })
+          .run();
       }
     }
   });
-  tx();
   return getSettings();
 }
 
-// ---------- Admin Auth ----------
+// ---------- Admin Auth (Drizzle ORM) ----------
 
 export function authenticateAdmin(
   username: string,
   password: string
-): { id: number; username: string } | null {
+): { id: number; username: string; passwordHash: string } | null {
+  const db = getDb();
+  const normalized = username.trim().toLowerCase();
+  const row = db
+    .select()
+    .from(adminsTable)
+    .where(sql`lower(${adminsTable.username}) = ${normalized}`)
+    .get();
+  if (!row) return null;
+  if (!verifyPassword(password, row.passwordHash)) return null;
+  return { id: row.id, username: row.username, passwordHash: row.passwordHash };
+}
+
+export function getAdminById(
+  adminId: number
+): { id: number; username: string; passwordHash: string } | null {
   const db = getDb();
   const row = db
-    .prepare(
-      "SELECT id, username, password_hash FROM admins WHERE lower(username) = lower(?)"
-    )
-    .get(username.trim()) as
-    | { id: number; username: string; password_hash: string }
-    | undefined;
-  if (!row) return null;
-  if (!verifyPassword(password, row.password_hash)) return null;
-  return { id: row.id, username: row.username };
+    .select()
+    .from(adminsTable)
+    .where(eq(adminsTable.id, adminId))
+    .get();
+  return row ?? null;
 }
 
 export function updateAdminCredentials(
@@ -697,55 +809,65 @@ export function updateAdminCredentials(
   currentPassword: string,
   newUsername?: string,
   newPassword?: string
-): { ok: boolean; error?: string; username?: string } {
+): {
+  ok: boolean;
+  error?: string;
+  username?: string;
+  passwordHash?: string;
+} {
   const db = getDb();
-  const row = db
-    .prepare("SELECT id, username, password_hash FROM admins WHERE id = ?")
-    .get(adminId) as
-    | { id: number; username: string; password_hash: string }
-    | undefined;
+  const row = getAdminById(adminId);
   if (!row) {
     return { ok: false, error: "Admin account not found." };
   }
-  if (!verifyPassword(currentPassword, row.password_hash)) {
+  if (!verifyPassword(currentPassword, row.passwordHash)) {
     return { ok: false, error: "Current password is incorrect." };
   }
 
   const finalUsername = newUsername?.trim().toLowerCase() || row.username;
   const finalHash =
-    newPassword && newPassword.length >= 6
+    newPassword && newPassword.length >= 8
       ? hashPassword(newPassword)
-      : row.password_hash;
+      : row.passwordHash;
 
-  db.prepare(
-    "UPDATE admins SET username = ?, password_hash = ?, updated_at = datetime('now') WHERE id = ?"
-  ).run(finalUsername, finalHash, adminId);
+  db.update(adminsTable)
+    .set({
+      username: finalUsername,
+      passwordHash: finalHash,
+      updatedAt: sql`datetime('now')`,
+    })
+    .where(eq(adminsTable.id, adminId))
+    .run();
 
-  return { ok: true, username: finalUsername };
+  return { ok: true, username: finalUsername, passwordHash: finalHash };
 }
 
-// ---------- Categories ----------
+// ---------- Categories (Drizzle ORM) ----------
 
 export function listCategories(includeDraftCounts = false): Category[] {
   const db = getDb();
-  const countFilter = includeDraftCounts ? "" : "AND p.is_published = 1";
+  const joinCond = includeDraftCounts
+    ? eq(productsTable.categoryId, categoriesTable.id)
+    : and(
+        eq(productsTable.categoryId, categoriesTable.id),
+        eq(productsTable.isPublished, true)
+      );
+
   const rows = db
-    .prepare(
-      `
-      SELECT
-        c.id,
-        c.name,
-        c.slug,
-        c.description,
-        c.sort_order,
-        COUNT(p.id) as product_count
-      FROM categories c
-      LEFT JOIN products p ON p.category_id = c.id ${countFilter}
-      GROUP BY c.id
-      ORDER BY c.sort_order ASC, c.id ASC
-    `
-    )
-    .all() as Category[];
+    .select({
+      id: categoriesTable.id,
+      name: categoriesTable.name,
+      slug: categoriesTable.slug,
+      description: categoriesTable.description,
+      sort_order: categoriesTable.sortOrder,
+      product_count: sql<number>`count(${productsTable.id})`,
+    })
+    .from(categoriesTable)
+    .leftJoin(productsTable, joinCond)
+    .groupBy(categoriesTable.id)
+    .orderBy(asc(categoriesTable.sortOrder), asc(categoriesTable.id))
+    .all();
+
   return rows;
 }
 
@@ -759,34 +881,40 @@ export function createCategory(input: {
   let slug = baseSlug;
   let counter = 1;
   while (
-    db.prepare("SELECT id FROM categories WHERE slug = ?").get(slug) !==
-    undefined
+    db
+      .select({ id: categoriesTable.id })
+      .from(categoriesTable)
+      .where(eq(categoriesTable.slug, slug))
+      .get() !== undefined
   ) {
     counter += 1;
     slug = `${baseSlug}-${counter}`;
   }
 
-  const maxSort =
-    (
-      db
-        .prepare("SELECT COALESCE(MAX(sort_order), 0) as m FROM categories")
-        .get() as { m: number }
-    ).m + 1;
+  const maxSortRow = db
+    .select({ maxSort: sql<number>`coalesce(max(${categoriesTable.sortOrder}), 0)` })
+    .from(categoriesTable)
+    .get();
+  const nextSort = (maxSortRow?.maxSort ?? 0) + 1;
 
-  const res = db
-    .prepare(
-      "INSERT INTO categories (name, slug, description, sort_order) VALUES (?, ?, ?, ?)"
-    )
-    .run(
-      input.name.trim(),
+  const inserted = db
+    .insert(categoriesTable)
+    .values({
+      name: input.name.trim(),
       slug,
-      (input.description || "").trim(),
-      input.sort_order ?? maxSort
-    );
+      description: (input.description || "").trim(),
+      sortOrder: input.sort_order ?? nextSort,
+    })
+    .returning()
+    .get();
 
-  return db
-    .prepare("SELECT * FROM categories WHERE id = ?")
-    .get(Number(res.lastInsertRowid)) as Category;
+  return {
+    id: inserted.id,
+    name: inserted.name,
+    slug: inserted.slug,
+    description: inserted.description,
+    sort_order: inserted.sortOrder,
+  };
 }
 
 export function updateCategory(
@@ -795,70 +923,68 @@ export function updateCategory(
 ): Category | null {
   const db = getDb();
   const existing = db
-    .prepare("SELECT * FROM categories WHERE id = ?")
-    .get(id) as Category | undefined;
+    .select()
+    .from(categoriesTable)
+    .where(eq(categoriesTable.id, id))
+    .get();
   if (!existing) return null;
 
-  const name = input.name?.trim() || existing.name;
-  const description =
-    input.description !== undefined
-      ? input.description.trim()
-      : existing.description;
-  const sort_order = input.sort_order ?? existing.sort_order;
+  const updated = db
+    .update(categoriesTable)
+    .set({
+      name: input.name?.trim() || existing.name,
+      description:
+        input.description !== undefined
+          ? input.description.trim()
+          : existing.description,
+      sortOrder: input.sort_order ?? existing.sortOrder,
+    })
+    .where(eq(categoriesTable.id, id))
+    .returning()
+    .get();
 
-  db.prepare(
-    "UPDATE categories SET name = ?, description = ?, sort_order = ? WHERE id = ?"
-  ).run(name, description, sort_order, id);
-
-  return db
-    .prepare("SELECT * FROM categories WHERE id = ?")
-    .get(id) as Category;
+  return {
+    id: updated.id,
+    name: updated.name,
+    slug: updated.slug,
+    description: updated.description,
+    sort_order: updated.sortOrder,
+  };
 }
 
 export function deleteCategory(id: number): { ok: boolean; error?: string } {
   const db = getDb();
-  const count = (
-    db
-      .prepare("SELECT COUNT(*) as c FROM products WHERE category_id = ?")
-      .get(id) as { c: number }
-  ).c;
+  const prodCountRow = db
+    .select({ count: sql<number>`count(*)` })
+    .from(productsTable)
+    .where(eq(productsTable.categoryId, id))
+    .get();
+  const count = prodCountRow?.count ?? 0;
+
   if (count > 0) {
     return {
       ok: false,
       error: `Cannot remove category while ${count} product(s) belong to it. Reassign or remove those items first.`,
     };
   }
-  db.prepare("DELETE FROM categories WHERE id = ?").run(id);
+
+  db.delete(categoriesTable).where(eq(categoriesTable.id, id)).run();
   return { ok: true };
 }
 
-// ---------- Products ----------
+// ---------- Products (Drizzle ORM) ----------
 
-interface RawProductRow {
-  id: number;
-  name: string;
-  slug: string;
-  category_id: number;
-  category_name: string;
-  category_slug: string;
-  price_lkr: number;
-  compare_at_lkr: number | null;
-  stock: number;
-  images_json: string;
-  short_description: string;
-  description: string;
-  material: string;
-  care_instructions: string;
-  is_featured: number;
-  is_published: number;
-  created_at: string;
-  updated_at: string;
+interface JoinedProductRow {
+  product: typeof productsTable.$inferSelect;
+  categoryName: string | null;
+  categorySlug: string | null;
 }
 
-function mapProductRow(row: RawProductRow): Product {
+function mapJoinedProduct(row: JoinedProductRow): Product {
+  const p = row.product;
   let images: string[] = [];
   try {
-    const parsed = JSON.parse(row.images_json);
+    const parsed = JSON.parse(p.imagesJson);
     if (Array.isArray(parsed)) {
       images = parsed.filter((x) => typeof x === "string" && x.length > 0);
     }
@@ -870,65 +996,64 @@ function mapProductRow(row: RawProductRow): Product {
   }
 
   return {
-    id: row.id,
-    name: row.name,
-    slug: row.slug,
-    category_id: row.category_id,
-    category_name: row.category_name || "Collection",
-    category_slug: row.category_slug || "collection",
-    price_lkr: row.price_lkr,
-    compare_at_lkr: row.compare_at_lkr,
-    stock: row.stock,
+    id: p.id,
+    name: p.name,
+    slug: p.slug,
+    category_id: p.categoryId,
+    category_name: row.categoryName || "Collection",
+    category_slug: row.categorySlug || "collection",
+    price_lkr: p.priceLkr,
+    compare_at_lkr: p.compareAtLkr,
+    stock: p.stock,
     images,
-    short_description: row.short_description,
-    description: row.description,
-    material: row.material,
-    care_instructions: row.care_instructions,
-    is_featured: Boolean(row.is_featured),
-    is_published: Boolean(row.is_published),
-    created_at: row.created_at,
-    updated_at: row.updated_at,
+    short_description: p.shortDescription,
+    description: p.description,
+    material: p.material,
+    care_instructions: p.careInstructions,
+    is_featured: Boolean(p.isFeatured),
+    is_published: Boolean(p.isPublished),
+    created_at: p.createdAt,
+    updated_at: p.updatedAt,
   };
 }
 
-export function listProducts(options?: {
-  includeHidden?: boolean;
-}): Product[] {
+export function listProducts(options?: { includeHidden?: boolean }): Product[] {
   const db = getDb();
-  const where = options?.includeHidden ? "" : "WHERE p.is_published = 1";
-  const rows = db
-    .prepare(
-      `
-      SELECT
-        p.*,
-        c.name as category_name,
-        c.slug as category_slug
-      FROM products p
-      LEFT JOIN categories c ON c.id = p.category_id
-      ${where}
-      ORDER BY p.is_featured DESC, p.id DESC
-    `
-    )
-    .all() as RawProductRow[];
-  return rows.map(mapProductRow);
+  const baseQuery = db
+    .select({
+      product: productsTable,
+      categoryName: categoriesTable.name,
+      categorySlug: categoriesTable.slug,
+    })
+    .from(productsTable)
+    .leftJoin(categoriesTable, eq(categoriesTable.id, productsTable.categoryId));
+
+  const rows = options?.includeHidden
+    ? baseQuery
+        .orderBy(desc(productsTable.isFeatured), desc(productsTable.id))
+        .all()
+    : baseQuery
+        .where(eq(productsTable.isPublished, true))
+        .orderBy(desc(productsTable.isFeatured), desc(productsTable.id))
+        .all();
+
+  return rows.map(mapJoinedProduct);
 }
 
 export function getProductById(id: number): Product | null {
   const db = getDb();
   const row = db
-    .prepare(
-      `
-      SELECT
-        p.*,
-        c.name as category_name,
-        c.slug as category_slug
-      FROM products p
-      LEFT JOIN categories c ON c.id = p.category_id
-      WHERE p.id = ?
-    `
-    )
-    .get(id) as RawProductRow | undefined;
-  return row ? mapProductRow(row) : null;
+    .select({
+      product: productsTable,
+      categoryName: categoriesTable.name,
+      categorySlug: categoriesTable.slug,
+    })
+    .from(productsTable)
+    .leftJoin(categoriesTable, eq(categoriesTable.id, productsTable.categoryId))
+    .where(eq(productsTable.id, id))
+    .get();
+
+  return row ? mapJoinedProduct(row) : null;
 }
 
 export interface ProductUpsertInput {
@@ -952,7 +1077,11 @@ export function createProduct(input: ProductUpsertInput): Product {
   let slug = baseSlug;
   let counter = 1;
   while (
-    db.prepare("SELECT id FROM products WHERE slug = ?").get(slug) !== undefined
+    db
+      .select({ id: productsTable.id })
+      .from(productsTable)
+      .where(eq(productsTable.slug, slug))
+      .get() !== undefined
   ) {
     counter += 1;
     slug = `${baseSlug}-${counter}`;
@@ -963,36 +1092,32 @@ export function createProduct(input: ProductUpsertInput): Product {
       ? input.images
       : ["/images/products/hero-obsidian-pendant.jpg"];
 
-  const res = db
-    .prepare(
-      `
-      INSERT INTO products (
-        name, slug, category_id, price_lkr, compare_at_lkr, stock,
-        images_json, short_description, description, material, care_instructions,
-        is_featured, is_published
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `
-    )
-    .run(
-      input.name.trim(),
+  const inserted = db
+    .insert(productsTable)
+    .values({
+      name: input.name.trim(),
       slug,
-      Number(input.category_id),
-      Math.max(0, Math.round(Number(input.price_lkr))),
-      input.compare_at_lkr ? Math.round(Number(input.compare_at_lkr)) : null,
-      Math.max(0, Math.round(Number(input.stock))),
-      JSON.stringify(images),
-      (input.short_description || "").trim(),
-      (input.description || "").trim(),
-      (input.material || "18k Gold PVD Stainless Steel").trim(),
-      (
+      categoryId: Number(input.category_id),
+      priceLkr: Math.max(0, Math.round(Number(input.price_lkr))),
+      compareAtLkr: input.compare_at_lkr
+        ? Math.round(Number(input.compare_at_lkr))
+        : null,
+      stock: Math.max(0, Math.round(Number(input.stock))),
+      imagesJson: JSON.stringify(images),
+      shortDescription: (input.short_description || "").trim(),
+      description: (input.description || "").trim(),
+      material: (input.material || "18k Gold PVD Stainless Steel").trim(),
+      careInstructions: (
         input.care_instructions ||
         "Store in a dry pouch away from direct perfumes."
       ).trim(),
-      input.is_featured ? 1 : 0,
-      input.is_published === false ? 0 : 1
-    );
+      isFeatured: Boolean(input.is_featured),
+      isPublished: input.is_published !== false,
+    })
+    .returning({ id: productsTable.id })
+    .get();
 
-  return getProductById(Number(res.lastInsertRowid))!;
+  return getProductById(inserted.id)!;
 }
 
 export function updateProduct(
@@ -1003,146 +1128,112 @@ export function updateProduct(
   const existing = getProductById(id);
   if (!existing) return null;
 
-  const name = partial.name !== undefined ? partial.name.trim() : existing.name;
-  const category_id =
-    partial.category_id !== undefined
-      ? Number(partial.category_id)
-      : existing.category_id;
-  const price_lkr =
-    partial.price_lkr !== undefined
-      ? Math.max(0, Math.round(Number(partial.price_lkr)))
-      : existing.price_lkr;
-  const compare_at_lkr =
-    partial.compare_at_lkr !== undefined
-      ? partial.compare_at_lkr
-        ? Math.round(Number(partial.compare_at_lkr))
-        : null
-      : existing.compare_at_lkr;
-  const stock =
-    partial.stock !== undefined
-      ? Math.max(0, Math.round(Number(partial.stock)))
-      : existing.stock;
   const images =
     partial.images !== undefined && partial.images.length > 0
       ? partial.images
       : existing.images;
-  const short_description =
-    partial.short_description !== undefined
-      ? partial.short_description.trim()
-      : existing.short_description;
-  const description =
-    partial.description !== undefined
-      ? partial.description.trim()
-      : existing.description;
-  const material =
-    partial.material !== undefined ? partial.material.trim() : existing.material;
-  const care_instructions =
-    partial.care_instructions !== undefined
-      ? partial.care_instructions.trim()
-      : existing.care_instructions;
-  const is_featured =
-    partial.is_featured !== undefined
-      ? partial.is_featured
-      : existing.is_featured;
-  const is_published =
-    partial.is_published !== undefined
-      ? partial.is_published
-      : existing.is_published;
 
-  db.prepare(
-    `
-    UPDATE products SET
-      name = ?,
-      category_id = ?,
-      price_lkr = ?,
-      compare_at_lkr = ?,
-      stock = ?,
-      images_json = ?,
-      short_description = ?,
-      description = ?,
-      material = ?,
-      care_instructions = ?,
-      is_featured = ?,
-      is_published = ?,
-      updated_at = datetime('now')
-    WHERE id = ?
-  `
-  ).run(
-    name,
-    category_id,
-    price_lkr,
-    compare_at_lkr,
-    stock,
-    JSON.stringify(images),
-    short_description,
-    description,
-    material,
-    care_instructions,
-    is_featured ? 1 : 0,
-    is_published ? 1 : 0,
-    id
-  );
+  db.update(productsTable)
+    .set({
+      name: partial.name !== undefined ? partial.name.trim() : existing.name,
+      categoryId:
+        partial.category_id !== undefined
+          ? Number(partial.category_id)
+          : existing.category_id,
+      priceLkr:
+        partial.price_lkr !== undefined
+          ? Math.max(0, Math.round(Number(partial.price_lkr)))
+          : existing.price_lkr,
+      compareAtLkr:
+        partial.compare_at_lkr !== undefined
+          ? partial.compare_at_lkr
+            ? Math.round(Number(partial.compare_at_lkr))
+            : null
+          : existing.compare_at_lkr,
+      stock:
+        partial.stock !== undefined
+          ? Math.max(0, Math.round(Number(partial.stock)))
+          : existing.stock,
+      imagesJson: JSON.stringify(images),
+      shortDescription:
+        partial.short_description !== undefined
+          ? partial.short_description.trim()
+          : existing.short_description,
+      description:
+        partial.description !== undefined
+          ? partial.description.trim()
+          : existing.description,
+      material:
+        partial.material !== undefined
+          ? partial.material.trim()
+          : existing.material,
+      careInstructions:
+        partial.care_instructions !== undefined
+          ? partial.care_instructions.trim()
+          : existing.care_instructions,
+      isFeatured:
+        partial.is_featured !== undefined
+          ? Boolean(partial.is_featured)
+          : existing.is_featured,
+      isPublished:
+        partial.is_published !== undefined
+          ? Boolean(partial.is_published)
+          : existing.is_published,
+      updatedAt: sql`datetime('now')`,
+    })
+    .where(eq(productsTable.id, id))
+    .run();
 
   return getProductById(id);
 }
 
 export function deleteProduct(id: number): boolean {
   const db = getDb();
-  const res = db.prepare("DELETE FROM products WHERE id = ?").run(id);
-  return res.changes > 0;
+  const existing = db
+    .select({ id: productsTable.id })
+    .from(productsTable)
+    .where(eq(productsTable.id, id))
+    .get();
+  if (!existing) return false;
+  db.delete(productsTable).where(eq(productsTable.id, id)).run();
+  return true;
 }
 
-// ---------- Orders & Stock Deduction State Machine ----------
+// ---------- Orders & Stock Deduction State Machine (Drizzle ORM) ----------
 
-interface RawOrderRow {
-  id: number;
-  order_code: string;
-  customer_name: string;
-  customer_phone: string;
-  customer_address: string;
-  customer_city: string;
-  customer_note: string;
-  items_json: string;
-  subtotal_lkr: number;
-  shipping_lkr: number;
-  total_lkr: number;
-  status: OrderStatus;
-  stock_deducted: number;
-  created_at: string;
-  updated_at: string;
-}
-
-function mapOrderRow(row: RawOrderRow): Order {
+function mapOrderRow(row: typeof ordersTable.$inferSelect): Order {
   let items: OrderItem[] = [];
   try {
-    items = JSON.parse(row.items_json) as OrderItem[];
+    items = JSON.parse(row.itemsJson) as OrderItem[];
   } catch {
     items = [];
   }
   return {
     id: row.id,
-    order_code: row.order_code,
-    customer_name: row.customer_name,
-    customer_phone: row.customer_phone,
-    customer_address: row.customer_address,
-    customer_city: row.customer_city,
-    customer_note: row.customer_note,
+    order_code: row.orderCode,
+    customer_name: row.customerName,
+    customer_phone: row.customerPhone,
+    customer_address: row.customerAddress,
+    customer_city: row.customerCity,
+    customer_note: row.customerNote,
     items,
-    subtotal_lkr: row.subtotal_lkr,
-    shipping_lkr: row.shipping_lkr,
-    total_lkr: row.total_lkr,
-    status: row.status,
-    stock_deducted: Boolean(row.stock_deducted),
-    created_at: row.created_at,
-    updated_at: row.updated_at,
+    subtotal_lkr: row.subtotalLkr,
+    shipping_lkr: row.shippingLkr,
+    total_lkr: row.totalLkr,
+    status: row.status as OrderStatus,
+    stock_deducted: Boolean(row.stockDeducted),
+    created_at: row.createdAt,
+    updated_at: row.updatedAt,
   };
 }
 
 export function listOrders(): Order[] {
   const db = getDb();
   const rows = db
-    .prepare("SELECT * FROM orders ORDER BY id DESC")
-    .all() as RawOrderRow[];
+    .select()
+    .from(ordersTable)
+    .orderBy(desc(ordersTable.id))
+    .all();
   return rows.map(mapOrderRow);
 }
 
@@ -1161,12 +1252,19 @@ export function createCustomerOrder(input: {
     return { ok: false, error: "Your shopping bag is empty." };
   }
 
+  // Consolidate duplicate product IDs in request so stock validation cannot be bypassed
+  const mergedQuantities = new Map<number, number>();
+  for (const reqItem of input.items) {
+    const pid = Number(reqItem.productId);
+    const qty = Math.max(1, Math.round(Number(reqItem.quantity)));
+    mergedQuantities.set(pid, (mergedQuantities.get(pid) || 0) + qty);
+  }
+
   const orderItems: OrderItem[] = [];
   let subtotal = 0;
 
-  for (const reqItem of input.items) {
-    const qty = Math.max(1, Math.round(Number(reqItem.quantity)));
-    const prod = getProductById(Number(reqItem.productId));
+  for (const [productId, qty] of mergedQuantities.entries()) {
+    const prod = getProductById(productId);
     if (!prod || !prod.is_published) {
       return {
         ok: false,
@@ -1203,46 +1301,35 @@ export function createCustomerOrder(input: {
       : settings.shipping_fee_lkr;
   const total = subtotal + shipping;
 
-  // Note: Per store policy, placing an order records it as 'pending' WITHOUT deducting stock.
-  // Stock is deducted only when Admin marks the order 'confirmed' (Paid / Confirmed).
-  const createTx = db.transaction(() => {
-    const maxId = (
-      db
-        .prepare("SELECT COALESCE(MAX(id), 0) as m FROM orders")
-        .get() as { m: number }
-    ).m;
-    const orderCode = `ELR-${1001 + maxId}`;
+  const order = db.transaction((tx) => {
+    const maxRow = tx
+      .select({ maxId: sql<number>`coalesce(max(${ordersTable.id}), 0)` })
+      .from(ordersTable)
+      .get();
+    const orderCode = `ELR-${1001 + (maxRow?.maxId ?? 0)}`;
 
-    const res = db
-      .prepare(
-        `
-        INSERT INTO orders (
-          order_code, customer_name, customer_phone, customer_address, customer_city,
-          customer_note, items_json, subtotal_lkr, shipping_lkr, total_lkr,
-          status, stock_deducted
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0)
-      `
-      )
-      .run(
+    const inserted = tx
+      .insert(ordersTable)
+      .values({
         orderCode,
-        input.customer_name.trim(),
-        input.customer_phone.trim(),
-        input.customer_address.trim(),
-        input.customer_city.trim(),
-        (input.customer_note || "").trim(),
-        JSON.stringify(orderItems),
-        subtotal,
-        shipping,
-        total
-      );
+        customerName: input.customer_name.trim(),
+        customerPhone: input.customer_phone.trim(),
+        customerAddress: input.customer_address.trim(),
+        customerCity: input.customer_city.trim(),
+        customerNote: (input.customer_note || "").trim(),
+        itemsJson: JSON.stringify(orderItems),
+        subtotalLkr: subtotal,
+        shippingLkr: shipping,
+        totalLkr: total,
+        status: "pending",
+        stockDeducted: false,
+      })
+      .returning()
+      .get();
 
-    const row = db
-      .prepare("SELECT * FROM orders WHERE id = ?")
-      .get(Number(res.lastInsertRowid)) as RawOrderRow;
-    return mapOrderRow(row);
+    return mapOrderRow(inserted);
   });
 
-  const order = createTx();
   return { ok: true, order };
 }
 
@@ -1265,10 +1352,12 @@ export function updateOrderStatus(
 } {
   const db = getDb();
 
-  const tx = db.transaction(() => {
-    const row = db
-      .prepare("SELECT * FROM orders WHERE id = ?")
-      .get(orderId) as RawOrderRow | undefined;
+  return db.transaction((tx) => {
+    const row = tx
+      .select()
+      .from(ordersTable)
+      .where(eq(ordersTable.id, orderId))
+      .get();
     if (!row) {
       return { ok: false, error: "Order not found." };
     }
@@ -1276,15 +1365,18 @@ export function updateOrderStatus(
     const order = mapOrderRow(row);
     const needsDeduction = DEDUCTED_STATUSES.includes(newStatus);
 
-    // Case 1: Order was not yet stock-deducted, and new status is Paid/Confirmed (or Dispatched/Completed)
     if (!order.stock_deducted && needsDeduction) {
       const shortfalls: string[] = [];
       for (const item of order.items) {
-        const prodRow = db
-          .prepare("SELECT id, name, stock FROM products WHERE id = ?")
-          .get(item.productId) as
-          | { id: number; name: string; stock: number }
-          | undefined;
+        const prodRow = tx
+          .select({
+            id: productsTable.id,
+            name: productsTable.name,
+            stock: productsTable.stock,
+          })
+          .from(productsTable)
+          .where(eq(productsTable.id, item.productId))
+          .get();
         if (prodRow && prodRow.stock < item.quantity) {
           shortfalls.push(
             `${prodRow.name} (ordered ${item.quantity}, only ${prodRow.stock} in stock)`
@@ -1303,44 +1395,60 @@ export function updateOrderStatus(
         };
       }
 
-      const deductStmt = db.prepare(
-        "UPDATE products SET stock = MAX(0, stock - ?), updated_at = datetime('now') WHERE id = ?"
-      );
       for (const item of order.items) {
-        deductStmt.run(item.quantity, item.productId);
+        tx.update(productsTable)
+          .set({
+            stock: sql`MAX(0, ${productsTable.stock} - ${item.quantity})`,
+            updatedAt: sql`datetime('now')`,
+          })
+          .where(eq(productsTable.id, item.productId))
+          .run();
       }
 
-      db.prepare(
-        "UPDATE orders SET status = ?, stock_deducted = 1, updated_at = datetime('now') WHERE id = ?"
-      ).run(newStatus, orderId);
-    }
-    // Case 2: Order already had stock deducted, and is now Cancelled or reverted to Pending Payment -> restore stock!
-    else if (order.stock_deducted && !needsDeduction) {
-      const restoreStmt = db.prepare(
-        "UPDATE products SET stock = stock + ?, updated_at = datetime('now') WHERE id = ?"
-      );
+      tx.update(ordersTable)
+        .set({
+          status: newStatus,
+          stockDeducted: true,
+          updatedAt: sql`datetime('now')`,
+        })
+        .where(eq(ordersTable.id, orderId))
+        .run();
+    } else if (order.stock_deducted && !needsDeduction) {
       for (const item of order.items) {
-        restoreStmt.run(item.quantity, item.productId);
+        tx.update(productsTable)
+          .set({
+            stock: sql`${productsTable.stock} + ${item.quantity}`,
+            updatedAt: sql`datetime('now')`,
+          })
+          .where(eq(productsTable.id, item.productId))
+          .run();
       }
 
-      db.prepare(
-        "UPDATE orders SET status = ?, stock_deducted = 0, updated_at = datetime('now') WHERE id = ?"
-      ).run(newStatus, orderId);
-    }
-    // Case 3: Status transition within same deduction state (e.g. confirmed -> dispatched -> completed, or pending -> cancelled)
-    else {
-      db.prepare(
-        "UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?"
-      ).run(newStatus, orderId);
+      tx.update(ordersTable)
+        .set({
+          status: newStatus,
+          stockDeducted: false,
+          updatedAt: sql`datetime('now')`,
+        })
+        .where(eq(ordersTable.id, orderId))
+        .run();
+    } else {
+      tx.update(ordersTable)
+        .set({
+          status: newStatus,
+          updatedAt: sql`datetime('now')`,
+        })
+        .where(eq(ordersTable.id, orderId))
+        .run();
     }
 
-    const updated = db
-      .prepare("SELECT * FROM orders WHERE id = ?")
-      .get(orderId) as RawOrderRow;
+    const updated = tx
+      .select()
+      .from(ordersTable)
+      .where(eq(ordersTable.id, orderId))
+      .get()!;
     return { ok: true, order: mapOrderRow(updated) };
   });
-
-  return tx();
 }
 
 export function getAdminOverviewStats(): AdminOverviewStats {
@@ -1348,47 +1456,58 @@ export function getAdminOverviewStats(): AdminOverviewStats {
   const settings = getSettings();
   const lowThreshold = settings.low_stock_threshold;
 
-  const prodStats = db
-    .prepare(
-      `
-      SELECT
-        COUNT(*) as totalProducts,
-        SUM(CASE WHEN is_published = 1 THEN 1 ELSE 0 END) as publishedProducts,
-        SUM(CASE WHEN stock > 0 AND stock <= ? THEN 1 ELSE 0 END) as lowStockCount,
-        SUM(CASE WHEN stock = 0 THEN 1 ELSE 0 END) as outOfStockCount
-      FROM products
-    `
-    )
-    .get(lowThreshold) as {
-    totalProducts: number;
-    publishedProducts: number;
-    lowStockCount: number;
-    outOfStockCount: number;
-  };
+  const totalProducts =
+    db
+      .select({ count: sql<number>`count(*)` })
+      .from(productsTable)
+      .get()?.count ?? 0;
 
-  const orderStats = db
-    .prepare(
-      `
-      SELECT
-        SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pendingOrdersCount,
-        SUM(CASE WHEN status IN ('confirmed', 'dispatched', 'completed') THEN 1 ELSE 0 END) as confirmedOrdersCount,
-        COALESCE(SUM(CASE WHEN status IN ('confirmed', 'dispatched', 'completed') THEN total_lkr ELSE 0 END), 0) as confirmedRevenueLkr
-      FROM orders
-    `
-    )
-    .get() as {
-    pendingOrdersCount: number;
-    confirmedOrdersCount: number;
-    confirmedRevenueLkr: number;
-  };
+  const publishedProducts =
+    db
+      .select({ count: sql<number>`count(*)` })
+      .from(productsTable)
+      .where(eq(productsTable.isPublished, true))
+      .get()?.count ?? 0;
+
+  const lowStockCount =
+    db
+      .select({ count: sql<number>`count(*)` })
+      .from(productsTable)
+      .where(
+        and(gt(productsTable.stock, 0), lte(productsTable.stock, lowThreshold))
+      )
+      .get()?.count ?? 0;
+
+  const outOfStockCount =
+    db
+      .select({ count: sql<number>`count(*)` })
+      .from(productsTable)
+      .where(eq(productsTable.stock, 0))
+      .get()?.count ?? 0;
+
+  const pendingOrdersCount =
+    db
+      .select({ count: sql<number>`count(*)` })
+      .from(ordersTable)
+      .where(eq(ordersTable.status, "pending"))
+      .get()?.count ?? 0;
+
+  const confirmedSummary = db
+    .select({
+      count: sql<number>`count(*)`,
+      revenue: sql<number>`coalesce(sum(${ordersTable.totalLkr}), 0)`,
+    })
+    .from(ordersTable)
+    .where(inArray(ordersTable.status, ["confirmed", "dispatched", "completed"]))
+    .get();
 
   return {
-    totalProducts: prodStats.totalProducts || 0,
-    publishedProducts: prodStats.publishedProducts || 0,
-    lowStockCount: prodStats.lowStockCount || 0,
-    outOfStockCount: prodStats.outOfStockCount || 0,
-    pendingOrdersCount: orderStats.pendingOrdersCount || 0,
-    confirmedOrdersCount: orderStats.confirmedOrdersCount || 0,
-    confirmedRevenueLkr: orderStats.confirmedRevenueLkr || 0,
+    totalProducts,
+    publishedProducts,
+    lowStockCount,
+    outOfStockCount,
+    pendingOrdersCount,
+    confirmedOrdersCount: confirmedSummary?.count ?? 0,
+    confirmedRevenueLkr: confirmedSummary?.revenue ?? 0,
   };
 }

@@ -1,18 +1,11 @@
 # =============================================================================
-# Elora Jewels — Multi-Stage Production Dockerfile
+# Elora Jewels — Multi-Stage Production Dockerfile (Zero Native C++ Addons)
 # Build:  docker build -t elora-jewels .
 # Run:    docker run -d --name elora-jewels -p 3000:3000 -v elora_data:/app/data elora-jewels
 # =============================================================================
 
 FROM node:22-bookworm-slim AS deps
 WORKDIR /app
-
-# Native build toolchain for better-sqlite3 fallback compilation if needed
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 \
-    make \
-    g++ \
-  && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
 RUN npm ci
@@ -44,13 +37,9 @@ RUN groupadd --system --gid 1001 nodejs \
   && mkdir -p /app/data/uploads \
   && chown -R nextjs:nodejs /app/data
 
-# Copy public assets and standalone Next.js server bundle
 COPY --from=builder --chown=nextjs:nodejs /app/public ./public
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-
-# Ensure native better-sqlite3 addon binary is intact
-COPY --from=deps --chown=nextjs:nodejs /app/node_modules/better-sqlite3 ./node_modules/better-sqlite3
 
 USER nextjs
 

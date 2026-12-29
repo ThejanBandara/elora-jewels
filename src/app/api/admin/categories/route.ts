@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getAuthenticatedAdmin } from "@/lib/auth";
 import { createCategory, listCategories } from "@/lib/db";
+import { verifySameOrigin } from "@/lib/security";
+import { CategoryCreateSchema } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 
@@ -13,6 +15,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const csrfError = verifySameOrigin(req);
+  if (csrfError) return csrfError;
+
   const admin = await getAuthenticatedAdmin();
   if (!admin) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -20,21 +25,15 @@ export async function POST(req: NextRequest) {
 
   try {
     const body = await req.json();
-    const name = String(body.name || "").trim();
-    if (!name) {
+    const parsed = CategoryCreateSchema.safeParse(body);
+    if (!parsed.success) {
       return NextResponse.json(
-        { error: "Category name is required." },
+        { error: parsed.error.issues[0]?.message || "Invalid category data." },
         { status: 400 }
       );
     }
 
-    const category = createCategory({
-      name,
-      description: body.description,
-      sort_order:
-        body.sort_order !== undefined ? Number(body.sort_order) : undefined,
-    });
-
+    const category = createCategory(parsed.data);
     return NextResponse.json({ category }, { status: 201 });
   } catch {
     return NextResponse.json(
